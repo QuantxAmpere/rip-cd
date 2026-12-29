@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # Copy an audio CD to FLAC files:  <Album> [FLAC]/01 - Artist - Title.flac
-# Usage: insert a CD, run rip-cd, wait, repeat. See --help for options.
+# Usage: insert a CD, run rip-cd --fast, wait, repeat. See --help for options.
 set -uo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: rip-cd [options] [songs]
 
-Copies the audio CD in the drive into a folder in the current directory.
-To copy only some songs, list their numbers: rip-cd 3-5,8
+Shows the songs on the audio CD in the drive, their total length and the
+estimated copying time. With --fast or --slow, copies them into a folder in the
+current directory. To pick only some songs, list their numbers:
+rip-cd --fast 3-5,8
 
-  -i, --info         only show the songs, total length and estimated copying
-                     time, without copying anything
+  -f, --fast         copy the CD as fast as the drive can, without checking
+                     for read errors
+  -s, --slow         copy the CD carefully, for scratched CDs
+  -i, --info         only show the information, copy nothing (default)
   -n, --name NAME    folder name to use (default: album title of the CD)
-  -f, --fast         faster, with less checking for read errors
       --no-eject     leave the CD in the drive when finished
   -d, --device DEV   CD drive (default: /dev/sr0)
   -h, --help         show this help
@@ -22,14 +25,14 @@ EOF
 
 # Copying speed for the --info estimate (1 = as long as the music plays),
 # measured with an ASUS SDRW-08U7M-U.
-speed_careful=2.5
-speed_fast=3.8
+speed_slow=2.5
+speed_fast=15
 
 die() { echo "Error: $*" >&2; exit 1; }
 
 # Get missing programs through nix if it is there, without installing them.
 missing=()
-for cmd in cyanrip cd-info metaflac jq curl column eject flock; do
+for cmd in cdparanoia cyanrip cd-info metaflac jq curl column eject flock; do
   command -v "$cmd" >/dev/null || missing+=("$cmd")
 done
 if ((${#missing[@]})); then
@@ -38,17 +41,18 @@ if ((${#missing[@]})); then
   fi
   export RIP_CD_IN_NIX=1
   exec nix --extra-experimental-features 'nix-command flakes' shell \
-    nixpkgs#cyanrip nixpkgs#libcdio nixpkgs#flac nixpkgs#jq nixpkgs#curl nixpkgs#util-linux \
+    nixpkgs#cdparanoia nixpkgs#cyanrip nixpkgs#libcdio nixpkgs#flac nixpkgs#jq nixpkgs#curl nixpkgs#util-linux \
     -c bash "$0" "$@"
 fi
 
-name='' paranoia=3 eject=1 info_only=0 dev=/dev/sr0 songs=''
+name='' mode='' want_info=0 eject=1 dev=/dev/sr0 songs=''
 while (($#)); do
   case $1 in
     -n|--name)   [[ -n ${2:-} ]] || die "$1 needs a value"; name=$2; shift ;;
     -d|--device) [[ -n ${2:-} ]] || die "$1 needs a value"; dev=$2; shift ;;
-    -i|--info)   info_only=1 ;;
-    -f|--fast)   paranoia=0 ;;
+    -i|--info)   want_info=1 ;;
+    -f|--fast)   [[ $mode != slow ]] || die "choose either --fast or --slow."; mode=fast ;;
+    -s|--slow)   [[ $mode != fast ]] || die "choose either --fast or --slow."; mode=slow ;;
     --no-eject)  eject=0 ;;
     -h|--help)   usage; exit 0 ;;
     [0-9]*|,*)   songs+=",$1" ;;
@@ -56,6 +60,9 @@ while (($#)); do
   esac
   shift
 done
+# Copying only starts when asked for with --fast or --slow.
+info_only=0
+if ((want_info)) || [[ -z $mode ]]; then info_only=1; fi
 songs=${songs//[[:space:]]/}
 [[ $songs =~ ^(,+[0-9]{1,2}(-[0-9]{1,2})?)*,*$ ]] || die "cannot read the song list. Example: 3-5,8"
 
@@ -160,8 +167,8 @@ if ((info_only)); then
     done
   } | column -t -s $'\t' -R 4
   printf '\nTotal:   %d songs, %s minutes\n' "$count" "$(mmss $((frames / 75)))"
-  printf 'Copying: about %s min, or about %s min with --fast\n' \
-    "$(minutes "$frames" "$speed_careful")" "$(minutes "$frames" "$speed_fast")"
+  printf 'Copying: about %s min with --fast, or about %s min with --slow\n' \
+    "$(minutes "$frames" "$speed_fast")" "$(minutes "$frames" "$speed_slow")"
   [[ -e $out ]] && echo "Note:    \"$out\" already exists."
   exit 0
 fi
@@ -220,35 +227,108 @@ draw_bars() {     # song number, percent of that song (whole number), time left
 
 # Copy into a temporary folder, so a half-finished album is never mistaken for a full one.
 tmp=$(mktemp -d ".rip-XXXXXX") || exit 1
-trap 'rm -rf -- "$tmp"' EXIT
+reader=''
+cleanup() {
+  [[ -n $reader ]] && kill "$reader" 2>/dev/null && wait "$reader" 2>/dev/null
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
 trap 'exit 130' INT TERM
 start=$SECONDS
 
 done_songs=0
-shopt -s lastpipe   # keep done_songs after the loop below
-(cd "$tmp" && exec cyanrip -N -A -U -d "$dev" -s 0 -P "$paranoia" -l "$(IFS=,; echo "${picked[*]}")" -o flac \
-  -D files -F '{track}' -L rip -M rip) 2>&1 | tee "$tmp/output.txt" | stdbuf -o0 tr '\r' '\n' \
-  | while IFS= read -r line; do
-      [[ $line =~ ^Ripping\ and\ encoding\ track\ ([0-9]+),\ progress\ -\ ([0-9]+)[0-9.]*%,\ ETA\ -\ ([^ ]+) ]] || continue
-      now="${BASH_REMATCH[*]:1}"
-      [[ $now != "$shown" ]] || continue
-      nr=${BASH_REMATCH[1]} pct=${BASH_REMATCH[2]} eta=${BASH_REMATCH[3]}
-      before=0 known=0
-      for i in "${picked[@]}"; do
-        ((i == nr)) && { known=1; break; }
-        before=$((before + 1))
-      done
-      ((known)) || continue
-      finished "$before"
-      draw_bars "$nr" "$pct" "$eta"
-      shown=$now
+
+# Read every song once, straight through, then convert them all at the same time.
+copy_fast() {
+  local ranges=() from='' last='' i k size before eta start=$SECONDS failed=0
+  for i in "${picked[@]}"; do   # neighbouring songs are read in one go
+    if [[ -n $last ]] && ((i == last + 1)); then ranges[-1]="$from-$i"
+    else from=$i; ranges+=("$i-$i"); fi
+    last=$i
+  done
+  mkdir "$tmp/files" "$tmp/wav" || exit 1
+
+  (
+    cd "$tmp/wav" || exit 1
+    trap 'kill "$pid" 2>/dev/null; exit 1' TERM
+    for range in "${ranges[@]}"; do
+      cdparanoia -d "$dev" -Z -q -B -- "$range" 2>>../output.txt &
+      pid=$!
+      wait "$pid" || exit 1
     done
-status=${PIPESTATUS[0]}
-if ((status == 0)); then finished "$count"; elif ((tty)); then echo; fi
-if ((status != 0)); then
-  tr '\r' '\n' <"$tmp/output.txt" | grep -av progress | tail -n 15 >&2
-  die "copying failed."
-fi
+  ) &
+  reader=$!
+
+  # Follow the growing files to show the progress.
+  while kill -0 "$reader" 2>/dev/null; do
+    before=0
+    for ((k = 0; k < count; k++)); do
+      i=${picked[k]}
+      size=$(stat -c %s "$tmp/wav/$(wav_name "$i")" 2>/dev/null) || break
+      ((size >= wav_header + (pos[i] - pos[i - 1]) * 2352)) || break
+      before=$((before + pos[i] - pos[i - 1]))
+    done
+    finished "$k"
+    if ((k < count)); then
+      size=$(((${size:-0} > wav_header ? size - wav_header : 0) / 2352))
+      eta='...'
+      ((SECONDS - start >= 5 && before + size > 0)) &&
+        eta="$(mmss $(((frames - before - size) * (SECONDS - start) / (before + size))))"
+      draw_bars "$i" $((size * 100 / (pos[i] - pos[i - 1]))) "$eta"
+    fi
+    sleep 0.3
+  done
+  wait "$reader" || failed=1
+  reader=''
+  if ((failed)); then
+    ((tty)) && echo
+    tail -n 15 "$tmp/output.txt" >&2
+    die "copying failed."
+  fi
+  for i in "${picked[@]}"; do
+    size=$(stat -c %s "$tmp/wav/$(wav_name "$i")" 2>/dev/null)
+    ((${size:-0} == wav_header + (pos[i] - pos[i - 1]) * 2352)) || die "song $i was not copied completely."
+  done
+  finished "$count"
+
+  echo "Converting to FLAC ..."
+  for i in "${picked[@]}"; do printf '%s\0' "$i"; done |
+    xargs -0 -P "$(nproc)" -I{} bash -c '
+      printf -v nr %02d "$1"
+      flac -s -o "$2/files/$nr.flac" "$2/wav/track$nr.cdda.wav"' _ {} "$tmp" || die "could not convert the songs."
+}
+wav_header=44
+wav_name() { printf 'track%02d.cdda.wav' "$1"; }
+
+# Read with cyanrip, which rereads until the data is consistent.
+copy_slow() {
+  shopt -s lastpipe   # keep done_songs after the loop below
+  (cd "$tmp" && exec cyanrip -N -A -U -d "$dev" -s 0 -P 3 -l "$(IFS=,; echo "${picked[*]}")" -o flac \
+    -D files -F '{track}' -L rip -M rip) 2>&1 | tee "$tmp/output.txt" | stdbuf -o0 tr '\r' '\n' \
+    | while IFS= read -r line; do
+        [[ $line =~ ^Ripping\ and\ encoding\ track\ ([0-9]+),\ progress\ -\ ([0-9]+)[0-9.]*%,\ ETA\ -\ ([^ ]+) ]] || continue
+        now="${BASH_REMATCH[*]:1}"
+        [[ $now != "$shown" ]] || continue
+        nr=${BASH_REMATCH[1]} pct=${BASH_REMATCH[2]} eta=${BASH_REMATCH[3]}
+        before=0 known=0
+        for i in "${picked[@]}"; do
+          ((i == nr)) && { known=1; break; }
+          before=$((before + 1))
+        done
+        ((known)) || continue
+        finished "$before"
+        draw_bars "$nr" "$pct" "$eta"
+        shown=$now
+      done
+  status=${PIPESTATUS[0]}
+  if ((status == 0)); then finished "$count"; elif ((tty)); then echo; fi
+  if ((status != 0)); then
+    tr '\r' '\n' <"$tmp/output.txt" | grep -av progress | tail -n 15 >&2
+    die "copying failed."
+  fi
+}
+
+if [[ $mode == fast ]]; then copy_fast; else copy_slow; fi
 
 # Name and tag the songs.
 copied=0
@@ -256,7 +336,7 @@ for f in "$tmp"/files/*.flac; do
   [[ -s $f ]] || die "a copied file is empty: $f"
   nr=$(basename "$f" .flac); nr=$((10#$nr))
   metaflac --remove-tag=TITLE --remove-tag=ARTIST --remove-tag=ALBUM --remove-tag=ALBUM_ARTIST \
-    --remove-tag=ALBUMARTIST --set-tag="TITLE=${title[$nr]:-Track $nr}" \
+    --remove-tag=ALBUMARTIST --remove-tag=TRACKNUMBER --set-tag="TRACKNUMBER=$nr" --set-tag="TITLE=${title[$nr]:-Track $nr}" \
     --set-tag="ARTIST=${artist[$nr]:-${artist[0]:-Unknown}}" --set-tag="ALBUM=$album" \
     --set-tag="ALBUMARTIST=${artist[0]:-Various Artists}" "$f" || die "could not tag $f"
   mv -- "$f" "$tmp/files/$(file_name "$nr")" || die "could not rename $f"
@@ -272,6 +352,6 @@ else
   mv -T -- "$tmp/files" "$out" || die "could not create \"$out\"."
 fi
 
-echo "Done: $copied songs in \"$out\" ($(((SECONDS - start) / 60)) min)"
+echo "Done: $copied songs in \"$out\" ($(mmss $((SECONDS - start))) min)"
 ((eject)) && { eject "$dev" || echo "Could not open the drive, please press its button."; }
 exit 0

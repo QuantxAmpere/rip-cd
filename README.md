@@ -8,10 +8,11 @@ Album [FLAC]/
   02 - Artist - Title.flac
 ```
 
-Insert a CD, run `rip-cd` in the folder where the music should go, wait until
-the tray opens, repeat.
+`rip-cd` alone only shows what is on the CD and how long copying would take. To
+copy it, run `rip-cd --fast` in the folder where the music should go, wait until
+the tray opens, repeat with the next CD. Use `--slow` if a CD is scratched.
 
-To copy only some songs, look up their numbers with `rip-cd --info` and list them:
+To copy only some songs, look up their numbers with `rip-cd` and list them:
 
 ```
 rip-cd --fast 3-5,8
@@ -21,15 +22,16 @@ If the folder of that CD already exists, listed songs are added to it.
 
 | Option | |
 |---|---|
-| `-i`, `--info` | only show the songs, total length and estimated copying time |
+| `-f`, `--fast` | copy the CD as fast as the drive can, without checking for read errors |
+| `-s`, `--slow` | copy the CD carefully, for scratched CDs |
+| `-i`, `--info` | only show the information, copy nothing (default) |
 | `-n`, `--name NAME` | folder name to use (default: album title of the CD) |
-| `-f`, `--fast` | faster, with less checking for read errors |
 | `--no-eject` | leave the CD in the drive when finished |
 | `-d`, `--device DEV` | CD drive (default: `/dev/sr0`) |
 
 Titles come from the CD itself (CD-TEXT) or, if it has none, from
 [MusicBrainz](https://musicbrainz.org). A failed or cancelled copy is removed.
 
-Needs `cyanrip`, `cd-info` (libcdio), `metaflac` (flac), `jq`, `curl`, and
+Needs `cdparanoia` (`--fast`), `cyanrip` (`--slow`), `cd-info` (libcdio), `metaflac` (flac), `jq`, `curl`, and
 `column`, `eject` and `flock` (util-linux). Missing programs are fetched through
 `nix shell` if Nix is available. Linux only.
