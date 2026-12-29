@@ -11,6 +11,14 @@ Album [FLAC]/
 Insert a CD, run `rip-cd` in the folder where the music should go, wait until
 the tray opens, repeat.
 
+To copy only some songs, look up their numbers with `rip-cd --info` and list them:
+
+```
+rip-cd --fast 3-5,8
+```
+
+If the folder of that CD already exists, listed songs are added to it.
+
 | Option | |
 |---|---|
 | `-i`, `--info` | only show the songs, total length and estimated copying time |
