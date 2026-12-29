@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Copy an audio CD to FLAC files:  <Album> [FLAC]/01 - Artist - Title.flac
+# Usage: insert a CD, run rip-cd, wait, repeat. See --help for options.
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: rip-cd [options]
+
+Copies the audio CD in the drive into a new folder in the current directory.
+
+  -i, --info         only show the songs, total length and estimated copying
+                     time, without copying anything
+  -n, --name NAME    folder name to use (default: album title of the CD)
+  -f, --fast         faster, with less checking for read errors
+      --no-eject     leave the CD in the drive when finished
+  -d, --device DEV   CD drive (default: /dev/sr0)
+  -h, --help         show this help
+EOF
+}
+
+# Copying speed for the --info estimate (1 = as long as the music plays),
+# measured with an ASUS SDRW-08U7M-U.
+speed_careful=2.5
+speed_fast=3.5
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# Get missing programs through nix if it is there, without installing them.
+missing=()
+for cmd in cyanrip cd-info metaflac jq curl column eject flock; do
+  command -v "$cmd" >/dev/null || missing+=("$cmd")
+done
+if ((${#missing[@]})); then
+  if [[ -n ${RIP_CD_IN_NIX:-} ]] || ! command -v nix >/dev/null; then
+    die "missing programs: ${missing[*]}"
+  fi
+  export RIP_CD_IN_NIX=1
+  exec nix --extra-experimental-features 'nix-command flakes' shell \
+    nixpkgs#cyanrip nixpkgs#libcdio nixpkgs#flac nixpkgs#jq nixpkgs#curl nixpkgs#util-linux \
+    -c bash "$0" "$@"
+fi
+
+name='' paranoia=3 eject=1 info_only=0 dev=/dev/sr0
+while (($#)); do
+  case $1 in
+    -n|--name)   [[ -n ${2:-} ]] || die "$1 needs a value"; name=$2; shift ;;
+    -d|--device) [[ -n ${2:-} ]] || die "$1 needs a value"; dev=$2; shift ;;
+    -i|--info)   info_only=1 ;;
+    -f|--fast)   paranoia=0 ;;
+    --no-eject)  eject=0 ;;
+    -h|--help)   usage; exit 0 ;;
+    *)           usage >&2; die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+[[ -b $dev ]] || die "no CD drive found at $dev. Is it plugged in?"
+
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/rip-cd.lock" || exit 1
+flock -n 9 || die "another copy is already running."
+[[ -w $PWD ]] || die "cannot write to $PWD."
+
+# Make a string safe to use as a file name.
+clean() { printf '%s' "$1" | sed 's#[/\\:*?"<>|]#-#g; s/[[:cntrl:]]//g; s/^[ .]*//; s/[ .]*$//'; }
+
+echo "Reading the CD ..."
+info=''
+for _ in {1..10}; do   # a freshly inserted CD needs a few seconds
+  info=$(cd-info --no-device-info --no-cddb -C "$dev" 2>/dev/null)
+  grep -qE '^ *[0-9]+: .* audio ' <<<"$info" && break
+  info=''
+  sleep 3
+done
+[[ -n $info ]] || die "no audio CD found in $dev."
+total=$(grep -cE '^ *[0-9]+: .* audio ' <<<"$info")
+
+album='' source='the CD itself'
+declare -A title artist
+
+# 1. Titles stored on the CD (CD-TEXT)
+while IFS=$'\t' read -r nr key value; do
+  case $nr:$key in
+    0:TITLE)     album=$value ;;
+    0:PERFORMER) artist[0]=$value ;;
+    *:TITLE)     title[$nr]=$value ;;
+    *:PERFORMER) artist[$nr]=$value ;;
+  esac
+done < <(awk '
+  /^CD-TEXT for Disc/  { nr = 0; on = 1; next }
+  /^CD-TEXT for Track/ { nr = $4 + 0; on = 1; next }
+  /^[^\t ]/            { on = 0 }
+  on && /^[\t ]+(TITLE|PERFORMER): / {
+    sub(/^[\t ]+/, ""); i = index($0, ": ")
+    print nr "\t" substr($0, 1, i - 1) "\t" substr($0, i + 2)
+  }' <<<"$info")
+
+# 2. Otherwise look the CD up on MusicBrainz
+if [[ ${#title[@]} -eq 0 ]]; then
+  source='MusicBrainz'
+  id=$(cyanrip -N -A -U -I -d "$dev" -s 0 2>/dev/null | sed -n 's/^DiscID: *//p' | head -n1)
+  json=''
+  [[ -n $id ]] && json=$(curl -sf --max-time 20 --retry 5 --retry-delay 3 \
+    -A 'rip-cd/1.0' \
+    "https://musicbrainz.org/ws/2/discid/$id?inc=recordings+artist-credits&fmt=json")
+  while IFS=$'\t' read -r nr a t; do
+    if [[ $nr == 0 ]]; then artist[0]=$a; album=$t
+    else artist[$nr]=$a; title[$nr]=$t; fi
+  done < <(jq -r --arg id "$id" '
+    def credit: map(.name + .joinphrase) | join("");
+    .releases[0] as $r
+    | ([$r.media[] | select(any(.discs[]?; .id == $id))] | first) as $m
+    | ["0", ($r."artist-credit" | credit),
+       $r.title + (if ($r.media | length) > 1 then " - CD\($m.position)" else "" end)],
+      ($m.tracks[] | [(.position | tostring), (."artist-credit" | credit), .title])
+    | map(gsub("[\t\n]"; " ")) | join("\t")' <<<"${json:-null}" 2>/dev/null)
+fi
+[[ ${#title[@]} -gt 0 ]] || source='nowhere, so the songs are just numbered'
+
+[[ -n $name ]] && album=$name
+[[ -n $album ]] || album="CD $(date '+%Y-%m-%d %H-%M')"
+out="$(clean "$album") [FLAC]"
+
+# Start position of every song plus the end of the CD, in 1/75 seconds
+mapfile -t pos < <(awk '/^ *[0-9]+: .* (audio|leadout)( |$)/ { print $3 + 0 }' <<<"$info")
+mmss() { printf '%d:%02d' $(($1 / 60)) $(($1 % 60)); }
+minutes() { awk -v f="$1" -v s="$2" 'BEGIN { m = f / 75 / s / 60; printf "%d", (m < 1 ? 1 : m + 0.5) }'; }
+song() { printf '%s - %s' "${artist[$1]:-${artist[0]:-Unknown}}" "${title[$1]:-Track $1}"; }
+
+if ((info_only)); then
+  frames=$((pos[total] - pos[0]))
+
+  printf '\nAlbum:   %s\nTitles:  from %s\n\n' "$album" "$source"
+  {
+    printf '#\tArtist\tTitle\tLength\n'
+    for ((i = 1; i <= total; i++)); do
+      printf '%02d\t%s\t%s\t%s\n' "$i" "${artist[$i]:-${artist[0]:-Unknown}}" "${title[$i]:-Track $i}" \
+        "$(mmss $(((pos[i] - pos[i - 1]) / 75)))"
+    done
+  } | column -t -s $'\t' -R 4
+  printf '\nTotal:   %d songs, %s minutes\n' "$total" "$(mmss $((frames / 75)))"
+  printf 'Copying: about %s min, or about %s min with --fast\n' \
+    "$(minutes "$frames" "$speed_careful")" "$(minutes "$frames" "$speed_fast")"
+  [[ -e $out ]] && echo "Note:    \"$out\" already exists."
+  exit 0
+fi
+
+[[ ! -e $out ]] || die "\"$out\" already exists. Use --name \"Other name\" to copy this CD anyway."
+
+echo "Album:  $album ($total songs, titles from $source)"
+
+# Progress: one line per finished song, then two bars at the bottom:
+# the current song and the whole CD.
+tty=0; [[ -t 1 ]] && tty=1
+shown='' bars=0   # bars=1 while the two bars are on the screen
+clear_bars() { ((bars)) && printf '\r\033[A\033[J'; bars=0; }
+finished() {      # print all songs up to number $1 as done
+  while ((done_songs < $1)); do
+    done_songs=$((done_songs + 1))
+    clear_bars
+    printf '(%02d/%02d) %s  done\n' "$done_songs" "$total" "$(song "$done_songs")"
+    shown=''
+  done
+}
+bar_line() {      # columns, text on the left, text before the bar, percent
+  local cols=$1 left=$2 right width=30 fill hashes dashes room
+  ((cols < 70)) && width=10
+  fill=$(($4 * width / 100))
+  printf -v hashes '%*s' "$fill" ''; printf -v dashes '%*s' $((width - fill)) ''
+  printf -v right ' %9s [%s%s] %3d%%' "$3" "${hashes// /#}" "${dashes// /-}" "$4"
+  room=$((cols - ${#right} - 1))
+  ((room < 0)) && room=0
+  left=${left:0:room}
+  printf '\r\033[K%s%*s%s' "$left" $((room - ${#left})) '' "$right"
+}
+draw_bars() {     # song number, percent of that song (whole number), time left
+  ((tty)) || return 0
+  local nr=$1 size cols all label
+  size=$(stty size 2>/dev/null </dev/tty); cols=${size#* }
+  [[ $cols =~ ^[1-9][0-9]*$ ]] || cols=80
+  all=$((((pos[nr - 1] - pos[0]) * 100 + (pos[nr] - pos[nr - 1]) * $2) / (pos[total] - pos[0])))
+  printf -v label '(%02d/%02d) %s' "$nr" "$total" "$(song "$nr")"
+  ((bars)) && printf '\r\033[A'
+  bar_line "$cols" "$label" '' "$2"
+  printf '\n'
+  bar_line "$cols" 'Total' "$3 left" "$all"
+  bars=1
+}
+
+# Copy into a temporary folder, so a half-finished album is never mistaken for a full one.
+tmp=$(mktemp -d ".rip-XXXXXX") || exit 1
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 130' INT TERM
+start=$SECONDS
+
+done_songs=0
+shopt -s lastpipe   # keep done_songs after the loop below
+(cd "$tmp" && exec cyanrip -N -A -U -d "$dev" -s 0 -P "$paranoia" -o flac \
+  -D files -F '{track}' -L rip -M rip) 2>&1 | tee "$tmp/output.txt" | stdbuf -o0 tr '\r' '\n' \
+  | while IFS= read -r line; do
+      [[ $line =~ ^Ripping\ and\ encoding\ track\ ([0-9]+),\ progress\ -\ ([0-9]+)[0-9.]*%,\ ETA\ -\ ([^ ]+) ]] || continue
+      now="${BASH_REMATCH[*]:1}"
+      [[ $now != "$shown" ]] || continue
+      nr=${BASH_REMATCH[1]} pct=${BASH_REMATCH[2]} eta=${BASH_REMATCH[3]}
+      ((nr >= 1 && nr <= total)) || continue
+      finished $((nr - 1))
+      draw_bars "$nr" "$pct" "$eta"
+      shown=$now
+    done
+status=${PIPESTATUS[0]}
+if ((status == 0)); then finished "$total"; elif ((tty)); then echo; fi
+if ((status != 0)); then
+  tr '\r' '\n' <"$tmp/output.txt" | grep -av progress | tail -n 15 >&2
+  die "copying failed."
+fi
+
+# Name and tag the songs.
+count=0
+for f in "$tmp"/files/*.flac; do
+  [[ -s $f ]] || die "a copied file is empty: $f"
+  nr=$(basename "$f" .flac); nr=$((10#$nr))
+  t=${title[$nr]:-Track $nr} a=${artist[$nr]:-${artist[0]:-Unknown}}
+  metaflac --remove-tag=TITLE --remove-tag=ARTIST --remove-tag=ALBUM --remove-tag=ALBUM_ARTIST \
+    --remove-tag=ALBUMARTIST --set-tag="TITLE=$t" --set-tag="ARTIST=$a" --set-tag="ALBUM=$album" \
+    --set-tag="ALBUMARTIST=${artist[0]:-Various Artists}" "$f" || die "could not tag $f"
+  mv -- "$f" "$tmp/files/$(printf '%02d' "$nr") - $(clean "$a") - $(clean "$t").flac" || die "could not rename $f"
+  count=$((count + 1))
+done
+((count == total)) || die "only $count of $total songs were copied."
+
+rm -f -- "$tmp/files/rip.cue" "$tmp/files/rip.log"
+chmod 755 "$tmp/files"
+mv -T -- "$tmp/files" "$out" || die "could not create \"$out\""
+
+echo "Done: $count songs in \"$out\" ($(((SECONDS - start) / 60)) min)"
+((eject)) && { eject "$dev" || echo "Could not open the drive, please press its button."; }
+exit 0
