@@ -25,7 +25,7 @@ If the folder of that CD already exists, listed songs are added to it.
 | `-f`, `--fast` | copy the CD as fast as the drive can, without checking for read errors |
 | `-s`, `--slow` | copy the CD carefully, for scratched CDs |
 | `-i`, `--info` | only show the information, copy nothing (default) |
-| `-n`, `--name NAME` | folder name to use (default: album title of the CD) |
+| `-n`, `--name NAME` | folder name to use (default: album title of the CD), also added to the end of every file name |
 | `--no-eject` | leave the CD in the drive when finished |
 | `-d`, `--device DEV` | CD drive (default: `/dev/sr0`) |
 

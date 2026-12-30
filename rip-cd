@@ -16,7 +16,8 @@ rip-cd --fast 3-5,8
                      for read errors
   -s, --slow         copy the CD carefully, for scratched CDs
   -i, --info         only show the information, copy nothing (default)
-  -n, --name NAME    folder name to use (default: album title of the CD)
+  -n, --name NAME    folder name to use (default: album title of the CD), also
+                     added to the end of every file name
       --no-eject     leave the CD in the drive when finished
   -d, --device DEV   CD drive (default: /dev/sr0)
   -h, --help         show this help
@@ -163,7 +164,8 @@ minutes() { awk -v f="$1" -v s="$2" 'BEGIN { m = f / 75 / s / 60; printf "%d", (
 frames=0
 for i in "${picked[@]}"; do frames=$((frames + pos[i] - pos[i - 1])); done
 file_name() {
-  printf '%02d - %s - %s.flac' "$1" "$(clean "${artist[$1]:-${artist[0]:-Unknown}}")" "$(clean "${title[$1]:-Track $1}")"
+  printf '%02d - %s - %s%s.flac' "$1" "$(clean "${artist[$1]:-${artist[0]:-Unknown}}")" \
+    "$(clean "${title[$1]:-Track $1}")" "${name:+ - $(clean "$name")}"
 }
 song() { printf '%s - %s' "${artist[$1]:-${artist[0]:-Unknown}}" "${title[$1]:-Track $1}"; }
 
