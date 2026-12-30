@@ -29,8 +29,8 @@ If the folder of that CD already exists, listed songs are added to it.
 | `--no-eject` | leave the CD in the drive when finished |
 | `-d`, `--device DEV` | CD drive (default: `/dev/sr0`) |
 
-Titles come from the CD itself (CD-TEXT) or, if it has none, from
-[MusicBrainz](https://musicbrainz.org). A failed or cancelled copy is removed.
+Titles come from [MusicBrainz](https://musicbrainz.org) or, if the CD is not
+listed there, from the CD itself (CD-TEXT). A failed or cancelled copy is removed.
 
 Needs `cdparanoia` (`--fast`), `cyanrip` (`--slow`), `cd-info` (libcdio), `metaflac` (flac), `jq`, `curl`, and
 `column`, `eject` and `flock` (util-linux). Missing programs are fetched through

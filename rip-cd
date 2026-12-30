@@ -76,15 +76,18 @@ flock -n 9 || die "another copy is already running."
 clean() { printf '%s' "$1" | sed 's#[/\\:*?"<>|]#-#g; s/[[:cntrl:]]//g; s/^[ .]*//; s/[ .]*$//'; }
 
 echo "Reading the CD ..."
-info=''
+toc=''
 for _ in {1..10}; do   # a freshly inserted CD needs a few seconds
-  info=$(cd-info --no-device-info --no-cddb -C "$dev" 2>/dev/null)
-  grep -qE '^ *[0-9]+: .* audio ' <<<"$info" && break
-  info=''
+  toc=$(LC_ALL=C timeout 30 cdparanoia -Q -d "$dev" 2>&1 | sed -nE 's/^ *[0-9]+\. +([0-9]+) \[[^]]*\] +([0-9]+) \[.*/\2 \1/p')
+  [[ -n $toc ]] && break
   sleep 3
 done
-[[ -n $info ]] || die "no audio CD found in $dev."
-total=$(grep -cE '^ *[0-9]+: .* audio ' <<<"$info")
+[[ -n $toc ]] || die "no audio CD found in $dev."
+# Start position of every song plus the end of the CD, in 1/75 seconds
+pos=()
+while read -r begin length; do pos+=("$begin"); end=$((begin + length)); done <<<"$toc"
+pos+=("$end")
+total=$((${#pos[@]} - 1))
 
 # Songs to copy, in CD order without duplicates. All of them if none were listed.
 picked=()
@@ -100,45 +103,54 @@ picked=("${picked[@]}")
 count=${#picked[@]}
 ((count)) || die "no songs listed. Example: 3-5,8"
 
-album='' source='the CD itself'
-declare -A title artist
+album='' source='MusicBrainz'
+declare -A title=() artist=()
 
-# 1. Titles stored on the CD (CD-TEXT)
-while IFS=$'\t' read -r nr key value; do
-  case $nr:$key in
-    0:TITLE)     album=$value ;;
-    0:PERFORMER) artist[0]=$value ;;
-    *:TITLE)     title[$nr]=$value ;;
-    *:PERFORMER) artist[$nr]=$value ;;
-  esac
-done < <(awk '
-  /^CD-TEXT for Disc/  { nr = 0; on = 1; next }
-  /^CD-TEXT for Track/ { nr = $4 + 0; on = 1; next }
-  /^[^\t ]/            { on = 0 }
-  on && /^[\t ]+(TITLE|PERFORMER): / {
-    sub(/^[\t ]+/, ""); i = index($0, ": ")
-    print nr "\t" substr($0, 1, i - 1) "\t" substr($0, i + 2)
-  }' <<<"$info")
+# 1. Look the CD up on MusicBrainz. Its ID is a hash of the song positions.
+disc_id() {
+  local i hex
+  hex=$(
+    printf '%02X%02X%08X' 1 "$total" $((pos[total] + 150))
+    for ((i = 0; i < 99; i++)); do printf '%08X' $((i < total ? pos[i] + 150 : 0)); done
+  )
+  hex=$(printf '%s' "$hex" | sha1sum | cut -d' ' -f1)
+  # shellcheck disable=SC2059
+  printf "$(sed 's/../\\x&/g' <<<"$hex")" | base64 | tr '+/=' '._-'
+}
+id=$(disc_id)
+json=$(curl -sf --max-time 20 --retry 5 --retry-delay 3 -A 'rip-cd/1.0' \
+  "https://musicbrainz.org/ws/2/discid/$id?inc=recordings+artist-credits&fmt=json")
+while IFS=$'\t' read -r nr a t; do
+  if [[ $nr == 0 ]]; then artist[0]=$a; album=$t
+  else artist[$nr]=$a; title[$nr]=$t; fi
+done < <(jq -r --arg id "$id" '
+  def credit: map(.name + .joinphrase) | join("");
+  .releases[0] as $r
+  | ([$r.media[] | select(any(.discs[]?; .id == $id))] | first) as $m
+  | ["0", ($r."artist-credit" | credit),
+     $r.title + (if ($r.media | length) > 1 then " - CD\($m.position)" else "" end)],
+    ($m.tracks[] | [(.position | tostring), (."artist-credit" | credit), .title])
+  | map(gsub("[\t\n]"; " ")) | join("\t")' <<<"${json:-null}" 2>/dev/null)
 
-# 2. Otherwise look the CD up on MusicBrainz
+# 2. Otherwise use the titles stored on the CD (CD-TEXT). cd-info also asks for
+# the ISRC of every song, which hangs on some CDs, so it gets a time limit.
 if [[ ${#title[@]} -eq 0 ]]; then
-  source='MusicBrainz'
-  id=$(cyanrip -N -A -U -I -d "$dev" -s 0 2>/dev/null | sed -n 's/^DiscID: *//p' | head -n1)
-  json=''
-  [[ -n $id ]] && json=$(curl -sf --max-time 20 --retry 5 --retry-delay 3 \
-    -A 'rip-cd/1.0' \
-    "https://musicbrainz.org/ws/2/discid/$id?inc=recordings+artist-credits&fmt=json")
-  while IFS=$'\t' read -r nr a t; do
-    if [[ $nr == 0 ]]; then artist[0]=$a; album=$t
-    else artist[$nr]=$a; title[$nr]=$t; fi
-  done < <(jq -r --arg id "$id" '
-    def credit: map(.name + .joinphrase) | join("");
-    .releases[0] as $r
-    | ([$r.media[] | select(any(.discs[]?; .id == $id))] | first) as $m
-    | ["0", ($r."artist-credit" | credit),
-       $r.title + (if ($r.media | length) > 1 then " - CD\($m.position)" else "" end)],
-      ($m.tracks[] | [(.position | tostring), (."artist-credit" | credit), .title])
-    | map(gsub("[\t\n]"; " ")) | join("\t")' <<<"${json:-null}" 2>/dev/null)
+  source='the CD itself'
+  while IFS=$'\t' read -r nr key value; do
+    case $nr:$key in
+      0:TITLE)     album=$value ;;
+      0:PERFORMER) artist[0]=$value ;;
+      *:TITLE)     title[$nr]=$value ;;
+      *:PERFORMER) artist[$nr]=$value ;;
+    esac
+  done < <(timeout -k 2 20 cd-info --no-device-info --no-cddb -C "$dev" 2>/dev/null | awk '
+    /^CD-TEXT for Disc/  { nr = 0; on = 1; next }
+    /^CD-TEXT for Track/ { nr = $4 + 0; on = 1; next }
+    /^[^\t ]/            { on = 0 }
+    on && /^[\t ]+(TITLE|PERFORMER): / {
+      sub(/^[\t ]+/, ""); i = index($0, ": ")
+      print nr "\t" substr($0, 1, i - 1) "\t" substr($0, i + 2)
+    }')
 fi
 [[ ${#title[@]} -gt 0 ]] || source='nowhere, so the songs are just numbered'
 
@@ -146,8 +158,6 @@ fi
 [[ -n $album ]] || album="CD $(date '+%Y-%m-%d %H-%M')"
 out="$(clean "$album") [FLAC]"
 
-# Start position of every song plus the end of the CD, in 1/75 seconds
-mapfile -t pos < <(awk '/^ *[0-9]+: .* (audio|leadout)( |$)/ { print $3 + 0 }' <<<"$info")
 mmss() { printf '%d:%02d' $(($1 / 60)) $(($1 % 60)); }
 minutes() { awk -v f="$1" -v s="$2" 'BEGIN { m = f / 75 / s / 60; printf "%d", (m < 1 ? 1 : m + 0.5) }'; }
 frames=0
